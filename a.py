@@ -3,17 +3,28 @@ import discord
 from discord.ext import commands
 import random
 import asyncio
-import json
 import os
 from collections import defaultdict
 from typing import List, Tuple
 from dotenv import load_dotenv
+import sqlite3
 
 load_dotenv()
 
 # -------------------------
 # 설정
 # -------------------------
+
+conn = sqlite3.connect("user.db")
+cursor = conn.cursor()
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER,
+    money INTEGER
+)
+""")
+
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")  # 여기에 토큰 넣거나 환경변수로 교체
 BALANCE_FILE = "balances.json"
 MIN_MAIN_BET = 1000     # 플레이어/뱅커/무승부 최소
@@ -24,6 +35,7 @@ SUMMARY_SHOW_SECONDS = 5  # 회차 종료 후 메시지 삭제 시간
 
 intents = discord.Intents.all()
 intents.message_content = True
+intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 BALANCE_LOCK = asyncio.Lock()
@@ -32,28 +44,36 @@ games = {}  # channel_id -> AutoGame
 # -------------------------
 # 유틸: 잔고 저장/불러오기
 # -------------------------
-def load_balances() -> dict:
-    if not os.path.exists(BALANCE_FILE):
-        return {}
-    try:
-        with open(BALANCE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+def register(uid: int) -> bool:
+    """
+    유저를 등록합니다.
+    이미 등록되어 있으면 False, 새로 등록하면 True 반환
+    """
+    with sqlite3.connect("user.db") as conn:
+        cursor = conn.cursor()
+        
+        # 이미 가입된 유저인지 확인
+        cursor.execute("SELECT uid FROM users WHERE uid = ?", (uid,))
+        if cursor.fetchone():
+            return False  # 이미 가입됨
+        
+        # 가입 처리
+        cursor.execute("INSERT INTO users (uid, money) VALUES (?, ?)", (uid, 1000))
+        return True
 
-def save_balances(data: dict):
-    with open(BALANCE_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def load_balances(uid):
+    cursor.execute("SELECT money FROM users WHERE uid = ?", (uid,))
+    row = cursor.fetchone()
+    return row[0]
 
-async def change_balance(user_id: int, delta: int) -> int:
-    async with BALANCE_LOCK:
-        balances = load_balances()
-        s = str(user_id)
-        balances[s] = balances.get(s, 0) + int(delta)
-        if balances[s] < 0:
-            balances[s] = 0
-        save_balances(balances)
-        return balances[s]
+def save_balances(uid,new_money):
+    cursor.execute("UPDATE users SET money = ? WHERE uid = ?", (new_money, uid))
+    conn.commit()
+
+def add_balances(uid,money):
+    existing_money = load_balances(uid)
+    cursor.execute("UPDATE users SET money = ? WHERE uid = ?",(money + existing_money,uid))
+    conn.commit()
 
 def get_balance_sync(user_id: int) -> int:
     balances = load_balances()
@@ -392,6 +412,34 @@ async def slash_stop(interaction: discord.Interaction):
     games[interaction.channel.id].stop()
     await interaction.response.send_message("🛑 자동게임 중지 요청됨.", ephemeral=True)
 
+@bot.tree.command(name="수동충전", description="잔액 충전 (관리자 전용)", )
+async def slash_charge(interaction: discord.Interaction, user: discord.Member, amount: int, ):
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ 관리자만 사용 가능", ephemeral=True)
+        return
+    else:
+        add_balances(user.id,amount)
+        balance = load_balances(user.id)
+        await interaction.response.send_message(f'<@{user.id}> 님에게 {amount}₩ 만큼 충전했습니다, 현재 잔액 {balance}₩', ephemeral=True)
+
+@bot.tree.command(name="잔액", description="잔액을 확인합니다.")
+async def slash_balance(interaction: discord.Interaction):
+    balance = load_balances(interaction.user.id)
+    await interaction.response.send_message(f'{interaction.user.mention}님의 현재 잔액은 {balance}₩ 입니다.', ephemeral=True)
+
+@bot.tree.command(name="가입", description="게임에 등록합니다.")
+async def slash_register(interaction: discord.Interaction):
+    success = register(interaction.user.id)
+    
+    if success:
+        await interaction.response.send_message(
+            f"{interaction.user.mention}님 가입이 완료되었습니다 ✅", ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            f"{interaction.user.mention}님은 이미 가입되어 있습니다 ❌", ephemeral=True
+        )
+
 # -------------------------
 # 봇 준비 완료
 # -------------------------
@@ -399,9 +447,7 @@ async def slash_stop(interaction: discord.Interaction):
 async def on_ready():
     print(f"✅ 로그인됨: {bot.user}")
     try:
-        guild = discord.Object(id=GUILD_ID)
-        await bot.tree.sync(guild=guild)
-        print(f"✅ 슬래시 명령어 동기화 완료 (길드: {GUILD_ID})")
+        await bot.tree.sync()
     except Exception as e:
         print("❌ 슬래시 동기화 오류:", e)
 
